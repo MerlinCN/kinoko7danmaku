@@ -12,6 +12,7 @@ import os
 import tomllib
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+from sentry_sdk.integrations import iter_default_integrations
 
 block_cipher = None
 
@@ -74,6 +75,8 @@ hiddenimports = [
 hiddenimports += bilibili_api_hiddenimports
 hiddenimports += qfluentwidgets_hiddenimports
 hiddenimports += stream_gears_hiddenimports
+# Sentry 的基础集成通过 import_module 动态加载；与 SDK 的实际版本保持一致。
+hiddenimports += [cls.__module__ for cls in iter_default_integrations(False)]
 
 a = Analysis(
     [str(root_dir / "src" / "main.py")],  # 入口文件

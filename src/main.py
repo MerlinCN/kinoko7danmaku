@@ -14,7 +14,7 @@ from qasync import QApplication, QEventLoop
 
 from core.const import DATA_DIR, RESOURCE_DIR
 from core.selftest import SELFTEST, write_report
-from core.telemetry import TELEMETRY_FILE, init_telemetry, install_loop_hook
+from core.telemetry import TELEMETRY_FILE, configure_sentry, init_telemetry, install_loop_hook
 from gui import MainWindow
 from gui.qt_compat import install_style_compat
 
@@ -42,6 +42,8 @@ def run_selftest() -> int:
     Returns:
         进程退出码，0 表示通过；失败时 traceback 由 `core.selftest` 的钩子写进报告
     """
+    # 自检不发送事件，也不走正式启动的容错分支：漏打包集成必须阻止发布。
+    configure_sentry('')
     _app = create_application([sys.argv[0]])
     window = MainWindow()
     window.grab()
