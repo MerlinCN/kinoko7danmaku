@@ -116,7 +116,17 @@ def init_telemetry() -> None:
     dsn = _load_dsn()
     if not dsn or not cfg.telemetryEnabled.value:
         return
+    try:
+        configure_sentry(dsn)
+    except Exception as e:
+        # 上报是可选功能，SDK 初始化失败不应阻止主窗口启动。
+        logger.warning(f'错误上报初始化失败，本次不上报：{type(e).__name__}')
+        return
+    logger.info('错误上报已启用')
 
+
+def configure_sentry(dsn: str) -> None:
+    """初始化 SDK 和集成；打包自检使用空 DSN，没有网络传输。"""
     sentry_sdk.init(
         dsn=dsn,
         release=get_version(),
@@ -131,6 +141,7 @@ def init_telemetry() -> None:
             'url_query_params': {'mode': 'off'},
             'stack_frame_variables': False,
         },
+        auto_enabling_integrations=False,
         integrations=[
             LoguruIntegration(
                 event_level=LoggingLevels.ERROR,
@@ -143,7 +154,6 @@ def init_telemetry() -> None:
     sentry_sdk.set_tag('os', sys.platform)
     sentry_sdk.set_tag('arch', platform.machine())
     sentry_sdk.set_tag('tts', str(cfg.activeTTS.value))
-    logger.info('错误上报已启用')
 
 
 def install_loop_hook(loop: asyncio.AbstractEventLoop) -> None:
