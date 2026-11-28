@@ -2,10 +2,9 @@
 
 import asyncio
 import atexit
+import ctypes
 import multiprocessing
 import sys
-
-from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
@@ -13,10 +12,26 @@ from bilibili_api.utils import network
 from loguru import logger
 from qasync import QApplication, QEventLoop
 
-from core.const import DATA_DIR
+from core.const import DATA_DIR, RESOURCE_DIR
 from core.selftest import SELFTEST, write_report
 from core.telemetry import TELEMETRY_FILE, init_telemetry, install_loop_hook
 from gui import MainWindow
+from gui.qt_compat import install_style_compat
+
+
+def create_application(args: list[str]) -> QApplication:
+    """创建 Qt 应用，在窗口创建前设置任务栏标识和应用图标。"""
+    if sys.platform == 'win32':
+        result = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('MerlinCN.Kinoko7Danmaku')
+        if result != 0:
+            logger.warning(f'设置 Windows 任务栏应用标识失败：HRESULT 0x{result & 0xFFFFFFFF:08X}')
+
+    app = QApplication(args)
+    install_style_compat(app)
+    app.setApplicationName('弹幕姬')
+    app.setOrganizationName('弹幕姬')
+    app.setWindowIcon(QIcon(str(RESOURCE_DIR / 'icon.ico')))
+    return app
 
 
 def run_selftest() -> int:
@@ -27,7 +42,7 @@ def run_selftest() -> int:
     Returns:
         进程退出码，0 表示通过；失败时 traceback 由 `core.selftest` 的钩子写进报告
     """
-    _app = QApplication([sys.argv[0]])
+    _app = create_application([sys.argv[0]])
     window = MainWindow()
     window.grab()
     write_report(f'ok\ntelemetry: {"已注入" if TELEMETRY_FILE.exists() else "未注入"}')
@@ -59,15 +74,7 @@ def main() -> None:
     # 启用高 DPI 支持（Qt6 默认启用，这里只设置缩放策略）
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
-    # 创建应用（使用 qasync 的 QApplication）
-    app = QApplication(sys.argv)
-    app.setApplicationName('弹幕姬')
-    app.setOrganizationName('弹幕姬')
-
-    # 设置应用图标（任务栏图标）
-    icon_path = Path.cwd() / 'resource' / 'icon.ico'
-    if icon_path.exists():
-        app.setWindowIcon(QIcon(str(icon_path)))
+    app = create_application(sys.argv)
 
     # 取消 bilibili_api 的 atexit 回调，因为 qasync 事件循环会在 atexit 前关闭
     # 导致 run_until_complete 失败

@@ -1,5 +1,6 @@
 """OmniVoice 本地服务界面"""
 
+import asyncio
 import time
 
 from pathlib import Path
@@ -526,6 +527,12 @@ class OmniVoiceInterface(QWidget):
         tooltip.show()
         return tooltip
 
+    def _show_task_error(self, toast: StateToolTip, title: str, error: Exception) -> None:
+        """关闭任务进度提示并显示失败原因。"""
+        toast.hide()
+        toast.deleteLater()
+        InfoBar.error(title=title, content=str(error), parent=self)
+
     @staticmethod
     def _toast_progress(tooltip: StateToolTip, progress: RuntimeProgress) -> None:
         """把进度写进提示
@@ -554,6 +561,7 @@ class OmniVoiceInterface(QWidget):
     async def _install(self) -> None:
         """安装本地运行时"""
         self._set_busy(busy=True)
+        self.status_metric.set_value('安装中', '正在准备本地运行时')
         toast = self._show_toast('正在安装本地运行时', '正在准备…')
         try:
             await omnivoice_runtime.install(
@@ -562,15 +570,13 @@ class OmniVoiceInterface(QWidget):
             )
         except Exception as e:
             logger.warning(f'安装 OmniVoice 运行时失败: {e!r}')
-            toast.setState(False)
-            toast.setTitle('安装失败')
-            toast.setContent(str(e))
+            self._show_task_error(toast, '安装失败', e)
+        else:
+            toast.setTitle('安装完成')
+            toast.setContent('可以启动本地服务了')
+            toast.setState(True)
+        finally:
             self._set_busy(busy=False)
-            return
-        toast.setState(True)
-        toast.setTitle('安装完成')
-        toast.setContent('可以启动本地服务了')
-        self._set_busy(busy=False)
         await self._refresh_state()
 
     @asyncSlot()
@@ -590,9 +596,7 @@ class OmniVoiceInterface(QWidget):
             )
         except Exception as e:
             logger.warning(f'启动 OmniVoice 服务失败: {e!r}')
-            toast.setState(False)
-            toast.setTitle('启动失败')
-            toast.setContent(str(e))
+            self._show_task_error(toast, '启动失败', e)
             self._set_busy(busy=False)
             return False
         toast.setState(True)
@@ -647,9 +651,7 @@ class OmniVoiceInterface(QWidget):
             await audio_player.play_bytes_async(audio)
         except Exception as e:
             logger.warning(f'OmniVoice 试听失败: {e!r}')
-            toast.setState(False)
-            toast.setTitle('合成失败')
-            toast.setContent(str(e))
+            self._show_task_error(toast, '合成失败', e)
             return
         finally:
             self.play_button.setEnabled(True)
@@ -663,6 +665,8 @@ class OmniVoiceInterface(QWidget):
     async def _refresh_state(self) -> None:
         """刷新运行时状态、指标与可见区域"""
         state = await omnivoice_runtime.state(cfg.omnivoicePort.value)
+        if self._busy:
+            return
         self._state = state
         text, color = _STATUS_STYLE[state.status]
         running = state.status == RuntimeStatus.RUNNING
@@ -688,18 +692,18 @@ class OmniVoiceInterface(QWidget):
 
         self.active_metric.set_value('是' if active else '否')
         self.active_metric.set_color('#2fa84f' if active else '#8a8a8a')
-        self._refresh_detail_metrics()
+        await self._refresh_detail_metrics()
 
-    def _refresh_detail_metrics(self) -> None:
+    async def _refresh_detail_metrics(self) -> None:
         """刷新设备与模型体积指标"""
         try:
-            backend = omnivoice_runtime.backend()
+            backend = await asyncio.to_thread(omnivoice_runtime.backend)
         except RuntimeError as e:
             self.device_metric.set_value('不支持', str(e))
         else:
             self.device_metric.set_value(backend.device_map.upper(), backend.description)
 
-        size = omnivoice_runtime.cached_model_bytes()
+        size = await asyncio.to_thread(omnivoice_runtime.cached_model_bytes)
         if size > 0:
             self.size_metric.set_value(f'{size / 1024**3:.1f} GB')
         else:
