@@ -5,6 +5,7 @@ import stream_gears
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from bilibili_api import Credential, live, user
+from bilibili_api.utils import network
 from loguru import logger
 
 from core.const import COOKIES_PATH
@@ -244,16 +245,43 @@ class BiliService(QObject):
         gift_merger.start()
 
     async def stop(self) -> None:
-        if self.run_task:
-            self.run_task.cancel()
-            self.run_task = None
+        """停止直播间监听，等待连接任务退出。"""
+        task, self.run_task = self.run_task, None
+        room, self.room_obj = self.room_obj, None
         if self.status_check_timer:
             self.status_check_timer.stop()
-        self.room_obj = None
+        if room is not None and room.get_status() == room.STATUS_ESTABLISHED:
+            try:
+                await asyncio.wait_for(room.disconnect(), timeout=3)
+            except Exception as e:
+                logger.warning(f'直播间未正常断开，将取消连接任务: {e!r}')
+        if task is not None:
+            task.cancel()
         self._set_connection_state(ConnectionState.DISCONNECTED)
         gift_merger.stop()
         await gift_merger.clear_all()
+        if task is not None:
+            (result,) = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(result, Exception):
+                logger.warning(f'直播间连接任务退出时出错: {result!r}')
         logger.info('停止直播间监听')
+
+    async def shutdown(self) -> None:
+        """退出应用时关闭本事件循环已有的 B 站会话，不创建新客户端或清除登录信息。"""
+        try:
+            await self.stop()
+        finally:
+            loop = asyncio.get_running_loop()
+            for name, pool in network.session_pool.items():
+                client = pool.get(loop)
+                if client is None:
+                    continue
+                try:
+                    await client.close()
+                except Exception:
+                    logger.exception(f'关闭 B 站客户端 {name} 失败')
+                else:
+                    pool.pop(loop, None)
 
     async def logout(self) -> None:
         await self.stop()

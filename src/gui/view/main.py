@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from bilibili_api.utils import network
 from loguru import logger
 from qasync import asyncSlot
 from qfluentwidgets import (
@@ -178,6 +177,7 @@ class MainWindow(FluentWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._init_ui()
         self._setup_interfaces()
         self._setup_system_tray()
@@ -483,34 +483,39 @@ class MainWindow(FluentWindow):
             QTimer.singleShot(0, self.hide)
         super().changeEvent(event)
 
-    @asyncSlot()
-    async def closeEvent(self, event: QCloseEvent) -> None:
-        """关闭事件处理
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """先保留 Qt 事件循环，等连接与后台服务关闭后再退出。"""
+        if self._shutdown_task is not None and self._shutdown_task.done():
+            event.accept()
+            return
 
-        关闭窗口时退出应用。
-
-        Args:
-            event: 关闭事件对象
-        """
-        # 隐藏系统托盘图标
+        event.ignore()
+        if self._shutdown_task is not None:
+            return
+        self.setEnabled(False)
         self.system_tray_icon.hide()
+        self._shutdown_task = asyncio.create_task(self._shutdown())
+        self._shutdown_task.add_done_callback(lambda _: QApplication.quit())
 
-        # 停止音频播放队列
-        logger.info('应用退出，正在停止音频播放队列')
-        await audio_player.stop_worker()
-        await omnivoice_runtime.stop(cfg.omnivoicePort.value)
+    async def _shutdown(self) -> None:
+        """独立回收各服务，单项失败不会跳过其余清理。"""
+        logger.info('应用退出，正在关闭连接与后台服务')
+        services = {
+            'B 站连接': bili_service.shutdown(),
+            '音频播放队列': audio_player.stop_worker(),
+            'OmniVoice': omnivoice_runtime.stop(cfg.omnivoicePort.value),
+        }
+        results = await asyncio.gather(*services.values(), return_exceptions=True)
+        for name, result in zip(services, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning(f'关闭{name}失败: {result!r}')
 
-        # run_forever() 返回后（QApplication.quit() 被调用后）
-        # 在事件循环关闭前，手动清理 bilibili_api 的 session
-        async def cleanup_bilibili_sessions() -> None:
-            for pool in network.session_pool.values():
-                for client in pool.values():
-                    await client.close()
-
-        await cleanup_bilibili_sessions()
-        # 关闭应用
-        QApplication.quit()
-        event.accept()
+        # 此时整个应用正在退出，页面的 asyncSlot 也必须在 Qt 停止派发事件前完成取消。
+        current = asyncio.current_task()
+        pending = [task for task in asyncio.all_tasks() if task is not current]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
     def _connect_signals(self) -> None:
         """连接信号"""

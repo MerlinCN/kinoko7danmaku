@@ -6,6 +6,7 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -20,6 +21,7 @@ import zipfile
 
 from collections.abc import Callable
 from enum import StrEnum
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import IO
 
@@ -236,8 +238,13 @@ class OmniVoiceRuntime:
             return 0
         total = 0
         for path in root.rglob('*'):
-            if path.is_file() and not path.is_symlink():
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
                 total += path.stat().st_size
+            except FileNotFoundError:
+                # 下载完成时临时文件可能刚被重命名，下一轮统计即可。
+                continue
         return total
 
     def backend(self) -> BackendInfo:
@@ -303,8 +310,9 @@ class OmniVoiceRuntime:
         """
         env = os.environ.copy()
         env['UV_PYTHON_INSTALL_DIR'] = str(self.runtime_dir() / 'python')
-        env['UV_CACHE_DIR'] = str(self.runtime_dir() / 'uv-cache')
         env['HF_HUB_DISABLE_TELEMETRY'] = '1'
+        # OmniVoice 模型公开可读，下载时无需携带本机缓存的 Hugging Face 令牌。
+        env['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
         if hf_endpoint:
             env['HF_ENDPOINT'] = hf_endpoint
         return env
@@ -319,7 +327,7 @@ class OmniVoiceRuntime:
             uv 可执行文件路径
 
         Raises:
-            RuntimeError: 下载或校验失败
+            RuntimeError: 校验失败或安装包中缺少 uv 可执行文件
         """
         uv = self.uv_path()
         if uv.exists():
@@ -350,19 +358,26 @@ class OmniVoiceRuntime:
             if hashlib.sha256(archive_path.read_bytes()).hexdigest() != expected:
                 raise RuntimeError('安装工具校验失败，请检查网络后重试')
 
+            staged_uv = Path(tmp) / uv.name
             if asset.endswith('.zip'):
                 with zipfile.ZipFile(archive_path) as zf:
-                    member = next(name for name in zf.namelist() if name.endswith('/uv.exe'))
-                    zf.extract(member, tmp)
-                    Path(tmp, member).replace(uv)
+                    members = (m for m in zf.infolist() if not m.is_dir() and Path(m.filename).name == uv.name)
+                    member = next(members, None)
+                    if member is None:
+                        raise RuntimeError(f'安装包 {asset} 中未找到 {uv.name}')
+                    with zf.open(member) as source, staged_uv.open('wb') as target:
+                        shutil.copyfileobj(source, target)
             else:
                 with tarfile.open(archive_path) as tf:
-                    member = next(m for m in tf.getmembers() if m.name.endswith('/uv') and m.isfile())
-                    tf.extract(member, tmp, filter='data')
-                    Path(tmp, member.name).replace(uv)
+                    entry = next((m for m in tf if m.isfile() and Path(m.name).name == uv.name), None)
+                    source = tf.extractfile(entry) if entry is not None else None
+                    if source is None:
+                        raise RuntimeError(f'安装包 {asset} 中未找到 {uv.name}')
+                    with source, staged_uv.open('wb') as target:
+                        shutil.copyfileobj(source, target)
+                staged_uv.chmod(0o755)
+            staged_uv.replace(uv)
 
-        if sys.platform != 'win32':
-            uv.chmod(0o755)
         logger.info(f'uv 已就绪: {uv}')
         return uv
 
@@ -406,7 +421,6 @@ class OmniVoiceRuntime:
 
         progress('正在安装 OmniVoice')
         self._run([str(uv), 'pip', 'install', '--python', python, 'omnivoice'], env)
-        logger.info(f'OmniVoice 运行时安装完成: {backend.description}')
 
     def _write_server_script(self) -> None:
         """把随应用分发的服务脚本写入运行时目录
@@ -434,10 +448,11 @@ class OmniVoiceRuntime:
         def notify(message: str) -> None:
             loop.call_soon_threadsafe(on_progress, RuntimeProgress(message=message))
 
-        backend = self.backend()
+        backend = await asyncio.to_thread(self.backend)
         async with self.lock:
             self.runtime_dir().mkdir(parents=True, exist_ok=True)
             env = self._build_env(hf_endpoint)
+            env['UV_NO_CACHE'] = '1'
             uv = await asyncio.to_thread(self._ensure_uv, notify)
             notify('正在创建 Python 环境')
             await asyncio.to_thread(
@@ -447,7 +462,7 @@ class OmniVoiceRuntime:
             )
             await asyncio.to_thread(self._install_deps, uv, backend, env, notify)
             await asyncio.to_thread(self._write_server_script)
-            await asyncio.to_thread(shutil.rmtree, self.runtime_dir() / 'uv-cache', ignore_errors=True)
+            logger.info(f'OmniVoice 运行时安装完成: {backend.description}')
             on_progress(RuntimeProgress(message='安装完成'))
 
     async def _healthy(self, port: int) -> bool:
@@ -459,14 +474,23 @@ class OmniVoiceRuntime:
         Returns:
             服务健康时返回 True
         """
+        return await asyncio.to_thread(self._probe_health, port)
+
+    @staticmethod
+    def _probe_health(port: int) -> bool:
+        """直连本地 HTTP 服务，避免为每轮探测初始化 HTTPS 证书或代理。"""
+        connection = HTTPConnection('127.0.0.1', port, timeout=2.0)
         try:
-            async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
-                response = await client.get(f'http://127.0.0.1:{port}/health')
-        except httpx.HTTPError:
+            connection.request('GET', '/health')
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            payload = json.loads(response.read(4096))
+        except (OSError, HTTPException, ValueError):
             return False
-        if response.status_code != 200:
-            return False
-        return bool(response.json().get('ready'))
+        finally:
+            connection.close()
+        return isinstance(payload, dict) and payload.get('ready') is True
 
     async def _model_total_bytes(self, hf_endpoint: str) -> int:
         """查询模型仓库的总体积
@@ -480,8 +504,7 @@ class OmniVoiceRuntime:
         base = (hf_endpoint or 'https://huggingface.co').rstrip('/')
         url = f'{base}/api/models/{MODEL_ID}/tree/main?recursive=true'
         try:
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-                response = await client.get(url)
+            response = await asyncio.to_thread(httpx.get, url, timeout=8.0, follow_redirects=True)
             response.raise_for_status()
             entries = response.json()
         except (httpx.HTTPError, ValueError) as e:
@@ -531,11 +554,32 @@ class OmniVoiceRuntime:
             if not self.is_installed():
                 raise RuntimeError('尚未安装本地运行时')
 
-            self._write_server_script()
-            backend = self.backend()
+            on_progress(RuntimeProgress(message='正在检测设备并启动本地服务'))
+            process = await asyncio.to_thread(self._launch_server, port, hf_endpoint)
             model_total = await self._model_total_bytes(hf_endpoint)
-            self._log_file = self.log_path().open('ab')
-            self._process = subprocess.Popen(
+
+            deadline = time.monotonic() + STARTUP_TIMEOUT
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    detail = await asyncio.to_thread(self._log_tail)
+                    raise RuntimeError(f'本地服务启动失败: {detail}')
+                if await self._healthy(port):
+                    self.pid_path().write_text(str(process.pid), encoding='utf-8')
+                    on_progress(RuntimeProgress(message='服务已就绪', percent=100))
+                    logger.info(f'OmniVoice 服务已启动: 127.0.0.1:{port}')
+                    return
+                on_progress(await asyncio.to_thread(self._download_progress, model_total))
+                await asyncio.sleep(2)
+
+            raise RuntimeError('本地服务启动超时')
+
+    def _launch_server(self, port: int, hf_endpoint: str) -> subprocess.Popen[bytes]:
+        """在工作线程中检测设备、启动服务进程并接管其日志输出。"""
+        backend = self.backend()
+        self._write_server_script()
+        log_file = self.log_path().open('ab')
+        try:
+            process = subprocess.Popen(
                 [
                     str(self.venv_python()),
                     str(self.server_script()),
@@ -554,26 +598,14 @@ class OmniVoiceRuntime:
                 stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW,
             )
-            self._pump_thread = threading.Thread(
-                target=self._pump_output,
-                args=(self._process, self._log_file),
-                daemon=True,
-            )
-            self._pump_thread.start()
-
-            deadline = time.monotonic() + STARTUP_TIMEOUT
-            while time.monotonic() < deadline:
-                if self._process.poll() is not None:
-                    raise RuntimeError(f'本地服务启动失败: {self._log_tail()}')
-                if await self._healthy(port):
-                    self.pid_path().write_text(str(self._process.pid), encoding='utf-8')
-                    on_progress(RuntimeProgress(message='服务已就绪', percent=100))
-                    logger.info(f'OmniVoice 服务已启动: 127.0.0.1:{port}')
-                    return
-                on_progress(self._download_progress(model_total))
-                await asyncio.sleep(2)
-
-            raise RuntimeError('本地服务启动超时')
+        except OSError:
+            log_file.close()
+            raise
+        self._process = process
+        self._log_file = log_file
+        self._pump_thread = threading.Thread(target=self._pump_output, args=(process, log_file), daemon=True)
+        self._pump_thread.start()
+        return process
 
     def _pump_output(self, process: subprocess.Popen[bytes], log_file: IO[bytes]) -> None:
         """把服务进程的输出同时写到日志文件与应用控制台
@@ -701,7 +733,8 @@ class OmniVoiceRuntime:
         if not self.is_installed():
             return RuntimeState(status=RuntimeStatus.NOT_INSTALLED, detail='需要先安装本地运行时')
         if await self._healthy(port):
-            return RuntimeState(status=RuntimeStatus.RUNNING, detail=f'{self.backend().description} · 服务已就绪')
+            backend = await asyncio.to_thread(self.backend)
+            return RuntimeState(status=RuntimeStatus.RUNNING, detail=f'{backend.description} · 服务已就绪')
         return RuntimeState(status=RuntimeStatus.INSTALLED, detail='服务未启动')
 
 

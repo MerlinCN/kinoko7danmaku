@@ -83,7 +83,10 @@ uv run src/main.py
 | OmniVoice 本地 | 零样本语音克隆，本机推理 | ❌ |
 | Edge | 微软免费 TTS | ❌ |
 
-OmniVoice 需要 Apple Silicon 或 NVIDIA 显卡（不支持 CPU 推理）。首次使用在 OmniVoice 页点「安装本地运行时」，之后点「启动服务」即可，PyTorch 与模型会自动下载到 `~/.kinoko7danmaku/runtimes/` 和系统 HuggingFace 缓存。
+OmniVoice 需要 Apple Silicon 或 NVIDIA 显卡（不支持 CPU 推理）。首次使用时：
+
+1. 点「安装本地运行时」。应用会下载专用的 uv，并将 Python 环境和 PyTorch 安装到 `~/.kinoko7danmaku/runtimes/omnivoice/`，无需提前安装 uv。
+2. 显示「已安装」后点「启动服务」。首次启动会匿名下载公开模型到系统 Hugging Face 缓存，再加载到设备；无需登录 Hugging Face。启动期间可以切换页面。
 
 ## 设置
 
