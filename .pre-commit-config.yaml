@@ -14,7 +14,7 @@ repos:
       - id: check-toml
 
   - repo: https://github.com/tombi-toml/tombi-pre-commit
-    rev: v1.11.3
+    rev: v1.11.4
     hooks:
       - id: tombi-lint
         args: ["--offline"]
@@ -32,7 +32,7 @@ repos:
       - id: ruff-format
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.9
+    rev: 0.13.13
     hooks:
       - id: uv-lock
       - id: uv-export
